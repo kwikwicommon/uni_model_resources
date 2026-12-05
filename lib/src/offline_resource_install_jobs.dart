@@ -57,8 +57,7 @@ class OfflineResourceInstallQueue {
   }
 
   bool hasActiveResource(String resourceId) {
-    final control = _controlsByResourceId[resourceId];
-    return control != null && !control.isCanceled;
+    return _controlsByResourceId.containsKey(resourceId);
   }
 
   void updateLatestJob(OfflineResourceInstallJob job) {
@@ -75,7 +74,7 @@ class OfflineResourceInstallQueue {
     required Object duplicateFailure,
   }) {
     final existingControl = _controlsByResourceId[job.resourceId];
-    if (existingControl != null && !existingControl.isCanceled) {
+    if (existingControl != null || _controlsByJobId.containsKey(job.jobId)) {
       return Future<T>.error(duplicateFailure);
     }
     final control = OfflineResourceJobControl(

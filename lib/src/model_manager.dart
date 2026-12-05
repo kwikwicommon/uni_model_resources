@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:developer' as developer;
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
@@ -8,7 +9,9 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:uni_model_resources/src/resource_directory_publication.dart';
 import 'package:uni_model_resources/src/resource_failure.dart';
+import 'package:uni_model_resources/src/speech_model_manager.dart';
 import 'resource_storage.dart';
 import 'resource_cancellation.dart';
 import 'package:uni_model_resources/src/offline_resource_adapters.dart';
@@ -84,7 +87,14 @@ class ModelManager {
                receiveTimeout: const Duration(minutes: 5),
              ),
            ),
-       _speechAdapter = speechAdapter ?? SpeechResourceAdapter(),
+       _speechAdapter =
+           speechAdapter ??
+           SpeechResourceAdapter(
+             speechModelManager: SpeechModelManager(
+               applicationSupportDirectoryProvider:
+                   applicationSupportDirectoryProvider,
+             ),
+           ),
        _remoteCatalogAvailable = remoteCatalogAvailable,
        _applicationSupportDirectoryProvider =
            applicationSupportDirectoryProvider ??
@@ -106,6 +116,27 @@ class ModelManager {
     );
   }
   static ModelManager instance = ModelManager();
+
+  Future<Directory> applicationSupportDirectory() {
+    return _applicationSupportDirectoryProvider();
+  }
+
+  /// Resolves interrupted local directory switches without scheduling downloads.
+  Future<void> recoverInterruptedPublications() async {
+    await Future.wait([
+      ResourceDirectoryPublication.generic.run(() async {
+        final support = await _applicationSupportDirectoryProvider();
+        await ResourceDirectoryPublication.generic.recover(support);
+      }),
+      _speechAdapter.recoverInterruptedPublications(),
+    ]);
+    _snapshotAt = null;
+  }
+
+  /// Identifies SDK work directories that must be skipped by cache cleanup.
+  static bool isPublicationWorkDirectory(String path) =>
+      ResourceDirectoryPublication.isWorkDirectory(path);
+
   final Future<void> Function(OfflineResourceStatus)? onInstalled;
   final Future<void> Function(OfflineResourceManifest)? onRemoved;
   final void Function(OfflineResourceInstallJob)? onJobChanged;
@@ -123,6 +154,8 @@ class ModelManager {
   static const _genericResourceRootDirectoryName = 'offline_resources';
   static const _downloadRootDirectoryName = 'offline_resource_downloads';
   static const _metadataFileName = '.transli_resource.json';
+  static const _installCanceledMessage =
+      'Offline resource install was canceled.';
 
   final ResourceStringStorage _storage;
   final Dio _dio;
@@ -137,7 +170,7 @@ class ModelManager {
       ResourceCancellationRegistry();
   late final OfflineResourceInstallQueue _installQueue;
   final Map<String, OfflineResourceInstallJob> _activeJobs = {};
-  bool _didRestoreInterruptedInstallJobs = false;
+  List<OfflineResourceInstallJob>? _installJobState;
   Future<void> _installJobWriteChain = Future<void>.value();
 
   List<OfflineResourceInstallJob> get activeJobs {
@@ -147,12 +180,36 @@ class ModelManager {
 
   List<OfflineResourceInstallJob> get installJobs {
     _restoreInterruptedInstallJobs();
-    return List.unmodifiable(_readPersistedInstallJobs());
+    return List.unmodifiable(_installJobState!);
   }
 
   Future<bool> cancelResourceInstall(String resourceIdOrJobId) async {
-    const message = 'Offline resource install was canceled.';
-    return _installQueue.cancel(resourceIdOrJobId, message: message);
+    final control = _installQueue.controlFor(resourceIdOrJobId);
+    if (control == null ||
+        control.latestJob.isFinished ||
+        !_installQueue.cancel(
+          resourceIdOrJobId,
+          message: _installCanceledMessage,
+        )) {
+      return false;
+    }
+    final job = control.latestJob;
+    if (control.hasStarted &&
+        job.sourceType == OfflineResourceSourceType.remote) {
+      try {
+        await _persistInstallJob(job.copyWith(updatedAt: _now()));
+      } catch (error) {
+        throw _offlineResourceServiceFailure(
+          kind: job.kind,
+          message: 'Could not save offline resource cancellation.',
+          code: 'offline_resource_cancelPersistenceFailed',
+          cause: error,
+        );
+      }
+    } else {
+      await _installJobWriteChain;
+    }
+    return true;
   }
 
   Future<int> cleanupStaleInstallArtifacts({
@@ -182,7 +239,10 @@ class ModelManager {
       }
       final referenceTime =
           referenceTimes[normalizedPath] ?? (await entity.stat()).modified;
-      if (referenceTime.isAfter(cutoff)) {
+      if (referenceTime.isAfter(cutoff) ||
+          _protectedDownloadDirectoryPaths(
+            staleCutoff: cutoff,
+          ).contains(normalizedPath)) {
         continue;
       }
       await entity.delete(recursive: true);
@@ -352,21 +412,61 @@ class ModelManager {
     OfflineResourceManifest manifest,
   ) async {
     _validateManifestForPublicUse(manifest);
-    final status = switch (manifest.kind) {
-      OfflineResourceKind.speechAsr ||
-      OfflineResourceKind.speechTts ||
-      OfflineResourceKind.speechSpeakerEmbedding ||
-      OfflineResourceKind.speechLanguageIdentification =>
-        await _speechAdapter.inspectResource(manifest),
-      OfflineResourceKind.ocr || OfflineResourceKind.translation =>
-        await _inspectGenericResource(manifest),
-    };
-    final metadata = await _readInstalledMetadata(status.directoryPath);
+    return _inspectResource(manifest);
+  }
+
+  Future<OfflineResourceStatus> _inspectResource(
+    OfflineResourceManifest manifest, {
+    bool verify = false,
+  }) {
+    if (_isSpeech(manifest.kind)) {
+      return _speechAdapter.inspectResourceWith(
+        manifest,
+        (status) => _enrichResourceStatus(status, verify: verify),
+      );
+    }
+    return ResourceDirectoryPublication.generic.run(() async {
+      final support = await _applicationSupportDirectoryProvider();
+      final directory = _genericResourceDirectory(support, manifest);
+      await ResourceDirectoryPublication.generic.recover(
+        support,
+        destination: directory,
+      );
+      final status = await _inspectGenericResource(manifest, directory.path);
+      return _enrichResourceStatus(status, verify: verify);
+    });
+  }
+
+  Future<OfflineResourceStatus> _enrichResourceStatus(
+    OfflineResourceStatus status, {
+    required bool verify,
+  }) async {
+    final manifest = status.manifest;
+    var metadata = await _readInstalledMetadata(status.directoryPath);
     final verifiedAt = _now();
-    final hasFingerprints = metadata['fileFingerprints'] is Map &&
+    final hasFingerprints =
+        metadata['fileFingerprints'] is Map &&
         (metadata['fileFingerprints'] as Map).isNotEmpty;
-    if (status.isInstalled && !hasFingerprints) {
-      await _recordLastVerifiedAt(status.directoryPath, manifest, verifiedAt);
+    final installedManifest = metadata['manifest'];
+    final hasInstalledManifest =
+        installedManifest is Map<String, dynamic> &&
+        metadata['resourceId'] == manifest.resourceId &&
+        installedManifest['resourceId'] == manifest.resourceId &&
+        installedManifest['kind'] == manifest.kind.name &&
+        installedManifest['directoryName'] == manifest.directoryName &&
+        installedManifest['version'] is String &&
+        installedManifest['version'] == metadata['version'] &&
+        installedManifest['files'] is List &&
+        (installedManifest['files'] as List).isNotEmpty;
+    final versionNeedsRepair =
+        verify && metadata['version'] != manifest.version;
+    if (status.isInstalled &&
+        (!hasFingerprints || !hasInstalledManifest || versionNeedsRepair)) {
+      metadata = await _writeInstalledMetadata(
+        status.directoryPath,
+        manifest,
+        verifiedAt: verifiedAt,
+      );
     }
     final usageRecords = _readUsageRecords();
 
@@ -418,7 +518,7 @@ class ModelManager {
             totalBytes: manifest.sizeBytes,
           );
           _emitJob(job, null);
-          final status = await inspectResource(manifest);
+          final status = await _inspectResource(manifest, verify: true);
           if (status.isInstalled) {
             await onInstalled?.call(status);
             job = job.copyWith(
@@ -490,26 +590,29 @@ class ModelManager {
       onJobChanged: onJobChanged,
       operation: (control) async {
         var job = control.latestJob;
-        final tempRoot = await _resolveTemporaryDirectory(manifest.kind);
-        final downloadDirectory = _resolveDownloadDirectory(
-          tempRoot: tempRoot,
-          jobId: jobId,
-          persistedPath: job.downloadDirectoryPath,
-        );
+        Directory? downloadDirectory;
         var removeDownloadDirectory = false;
-        await _ensureDirectoryAvailable(
-          directory: downloadDirectory,
-          kind: manifest.kind,
-          category: WindowsOfflineResourceInstallErrorCategory
-              .temporaryDirectoryUnavailable,
-        );
-        job = job.copyWith(
-          downloadDirectoryPath: downloadDirectory.path,
-          canResume: true,
-        );
-        _emitJob(job, onJobChanged);
-
         try {
+          _throwIfInstallCanceled(control);
+          final tempRoot = await _resolveTemporaryDirectory(manifest.kind);
+          final staging = _resolveDownloadDirectory(
+            tempRoot: tempRoot,
+            jobId: jobId,
+            persistedPath: job.downloadDirectoryPath,
+          );
+          downloadDirectory = staging;
+          await _ensureDirectoryAvailable(
+            directory: staging,
+            kind: manifest.kind,
+            category: WindowsOfflineResourceInstallErrorCategory
+                .temporaryDirectoryUnavailable,
+          );
+          job = job.copyWith(
+            downloadDirectoryPath: staging.path,
+            canResume: true,
+          );
+          await _emitJobAndPersist(job, onJobChanged);
+
           _throwIfInstallCanceled(control);
           final totalBytes = manifest.sizeBytes;
           var completedBytes = 0;
@@ -519,7 +622,7 @@ class ModelManager {
           for (final file in manifest.files) {
             _throwIfInstallCanceled(control);
             final destinationPath = p.joinAll([
-              downloadDirectory.path,
+              staging.path,
               ...file.path.split('/'),
             ]);
             final destinationFile = File(destinationPath);
@@ -588,7 +691,7 @@ class ModelManager {
             totalBytes: totalBytes,
           );
           _emitJob(job, onJobChanged);
-          await _validateResourceDirectory(downloadDirectory.path, manifest);
+          await _validateResourceDirectory(staging.path, manifest);
 
           _throwIfInstallCanceled(control);
           job = job.copyWith(
@@ -597,7 +700,7 @@ class ModelManager {
             totalBytes: totalBytes,
           );
           _emitJob(job, onJobChanged);
-          await _installFromValidatedDirectory(downloadDirectory, manifest);
+          await _installFromValidatedDirectory(staging, manifest);
 
           final status = await inspectResource(manifest);
           await onInstalled?.call(status);
@@ -608,8 +711,8 @@ class ModelManager {
             completedAt: _now(),
             canResume: false,
           );
+          await _emitJobAndPersist(job, onJobChanged, removeWhenFinished: true);
           removeDownloadDirectory = true;
-          _emitJob(job, onJobChanged, removeWhenFinished: true);
           return status;
         } on OfflineResourceInstallCanceled catch (error) {
           final latestJob = control.latestJob;
@@ -663,7 +766,9 @@ class ModelManager {
           );
           throw failure;
         } finally {
-          if (removeDownloadDirectory && await downloadDirectory.exists()) {
+          if (removeDownloadDirectory &&
+              downloadDirectory != null &&
+              await downloadDirectory.exists()) {
             await downloadDirectory.delete(recursive: true);
           }
         }
@@ -1008,10 +1113,21 @@ class ModelManager {
       );
     }
     await onRemoved?.call(manifest);
-    final directory = Directory(await resolveResourceDirectoryPath(manifest));
-    if (await _isRealDirectory(directory)) {
-      await directory.delete(recursive: true);
-    }
+    final publisher = _isSpeech(manifest.kind)
+        ? ResourceDirectoryPublication.speech
+        : ResourceDirectoryPublication.generic;
+    await publisher.run(() async {
+      final support = await _applicationSupportDirectoryProvider();
+      final directory = _resourceDirectory(support, manifest);
+      await publisher.recover(
+        support,
+        destination: directory,
+        requireRecovery: true,
+      );
+      if (await _isRealDirectory(directory)) {
+        await directory.delete(recursive: true);
+      }
+    });
   }
 
   Future<void> recordResourceUsed(String resourceId, {DateTime? usedAt}) async {
@@ -1125,17 +1241,8 @@ class ModelManager {
     OfflineResourceManifest manifest,
   ) async {
     _validateManifestForPublicUse(manifest);
-    if (_isSpeech(manifest.kind)) {
-      final supportDirectory = await _applicationSupportDirectoryProvider();
-      return p.join(
-        supportDirectory.path,
-        'sherpa_onnx',
-        manifest.directoryName,
-      );
-    }
-
-    final root = await _genericResourceRootDirectory(manifest.kind);
-    return p.join(root.path, manifest.directoryName);
+    final support = await _applicationSupportDirectoryProvider();
+    return _resourceDirectory(support, manifest).path;
   }
 
   Future<Map<String, Object?>> _probeDirectoryAccess(
@@ -1187,37 +1294,40 @@ class ModelManager {
     OfflineResourceManifest manifest,
   ) async {
     _validateManifestForFileSystemUse(manifest);
-    if (_isSpeech(manifest.kind)) {
+    final isSpeech = _isSpeech(manifest.kind);
+    if (isSpeech) {
       await _speechAdapter.installFromDirectory(
         sourceDirectory: sourceDirectory,
         manifest: manifest,
       );
-      await _cleanupDeprecatedSpeechResources(manifest);
     } else {
-      switch (manifest.kind) {
-        case OfflineResourceKind.ocr:
-          await _copyGenericResource(
-            sourceDirectory: sourceDirectory,
-            manifest: manifest,
-          );
-          break;
-        case OfflineResourceKind.translation:
-          await _copyGenericResource(
-            sourceDirectory: sourceDirectory,
-            manifest: manifest,
-          );
-          break;
-        case OfflineResourceKind.speechAsr:
-        case OfflineResourceKind.speechTts:
-        case OfflineResourceKind.speechSpeakerEmbedding:
-        case OfflineResourceKind.speechLanguageIdentification:
-          break;
-      }
-      await _cleanupDeprecatedGenericResources(manifest);
+      await ResourceDirectoryPublication.generic.run(
+        () => _copyGenericResource(
+          sourceDirectory: sourceDirectory,
+          manifest: manifest,
+        ),
+      );
     }
 
-    final directoryPath = await resolveResourceDirectoryPath(manifest);
-    await _writeInstalledMetadata(directoryPath, manifest);
+    try {
+      if (isSpeech) {
+        await ResourceDirectoryPublication.speech.run(
+          () => _cleanupDeprecatedSpeechResources(manifest),
+        );
+      } else {
+        await ResourceDirectoryPublication.generic.run(
+          () => _cleanupDeprecatedGenericResources(manifest),
+        );
+      }
+    } catch (error, stackTrace) {
+      developer.log(
+        'Could not clean up deprecated offline resources for "${manifest.resourceId}".',
+        name: 'uni_model_resources',
+        level: 900,
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
   }
 
   Future<void> _cleanupDeprecatedSpeechResources(
@@ -1229,14 +1339,13 @@ class ModelManager {
     }
     final supportDirectory = await _applicationSupportDirectoryProvider();
     final sherpaRoot = Directory(p.join(supportDirectory.path, 'sherpa_onnx'));
-    if (!await sherpaRoot.exists()) {
+    if (!await _isRealDirectory(sherpaRoot)) {
       return;
     }
-    final currentPath = p.normalize(
-      await resolveResourceDirectoryPath(manifest),
-    );
+    await ResourceDirectoryPublication.speech.recover(supportDirectory);
+    final currentPath = p.normalize(_resourceDirectory(supportDirectory, manifest).path);
     await for (final entity in sherpaRoot.list(followLinks: false)) {
-      if (entity is! Directory) {
+      if (entity is! Directory || isPublicationWorkDirectory(entity.path)) {
         continue;
       }
       final directoryPath = p.normalize(entity.path);
@@ -1254,9 +1363,9 @@ class ModelManager {
 
   Future<OfflineResourceStatus> _inspectGenericResource(
     OfflineResourceManifest manifest,
+    String directoryPath,
   ) async {
     _validateManifestForFileSystemUse(manifest);
-    final directoryPath = await resolveResourceDirectoryPath(manifest);
     final metadata = await _readInstalledMetadata(directoryPath);
     final savedFingerprints = (metadata['fileFingerprints'] is Map)
         ? Map<String, dynamic>.from(metadata['fileFingerprints'] as Map)
@@ -1327,8 +1436,8 @@ class ModelManager {
           directoryPath,
           ...manifestFile.path.split('/'),
         ]);
-        final fingerprint = savedFingerprints?[manifestFile.path]
-            as Map<String, dynamic>?;
+        final fingerprint =
+            savedFingerprints?[manifestFile.path] as Map<String, dynamic>?;
         statuses[index] = await _inspectFile(
           manifestFile,
           filePath,
@@ -1350,9 +1459,8 @@ class ModelManager {
     required Directory sourceDirectory,
     required OfflineResourceManifest manifest,
   }) async {
-    final destinationDirectory = Directory(
-      await resolveResourceDirectoryPath(manifest),
-    );
+    final support = await _applicationSupportDirectoryProvider();
+    final destinationDirectory = _genericResourceDirectory(support, manifest);
     final sourcePath = p.normalize(p.absolute(sourceDirectory.path));
     final destinationPath = p.normalize(p.absolute(destinationDirectory.path));
     if (sourcePath == destinationPath ||
@@ -1367,57 +1475,36 @@ class ModelManager {
         code: 'offline_resource_overlappingPaths',
       );
     }
-    final parentDirectory = destinationDirectory.parent;
-    await parentDirectory.create(recursive: true);
-    final suffix = _now().microsecondsSinceEpoch;
-    final stagingDirectory = Directory(
-      p.join(parentDirectory.path, '${manifest.directoryName}.staging.$suffix'),
-    );
-    final backupDirectory = Directory(
-      p.join(parentDirectory.path, '${manifest.directoryName}.backup.$suffix'),
-    );
-    var movedExistingDirectory = false;
+    await ResourceDirectoryPublication.generic.replace(
+      support: support,
+      destination: destinationDirectory,
+      populate: (stagingDirectory) async {
+        for (final manifestFile in manifest.files) {
+          final sourcePath = p.joinAll([
+            sourceDirectory.path,
+            ...manifestFile.path.split('/'),
+          ]);
+          final destinationPath = p.joinAll([
+            stagingDirectory.path,
+            ...manifestFile.path.split('/'),
+          ]);
+          final destinationFile = File(destinationPath);
+          await destinationFile.parent.create(recursive: true);
+          await File(sourcePath).copy(destinationPath);
+        }
 
-    try {
-      await stagingDirectory.create(recursive: true);
-      for (final manifestFile in manifest.files) {
-        final sourcePath = p.joinAll([
-          sourceDirectory.path,
-          ...manifestFile.path.split('/'),
-        ]);
-        final destinationPath = p.joinAll([
-          stagingDirectory.path,
-          ...manifestFile.path.split('/'),
-        ]);
-        final destinationFile = File(destinationPath);
-        await destinationFile.parent.create(recursive: true);
-        await File(sourcePath).copy(destinationPath);
-      }
-
-      await _validateResourceDirectory(stagingDirectory.path, manifest);
-      if (await _isRealDirectory(destinationDirectory)) {
-        await destinationDirectory.rename(backupDirectory.path);
-        movedExistingDirectory = true;
-      }
-      await stagingDirectory.rename(destinationDirectory.path);
-      if (movedExistingDirectory) {
-        await _deleteDirectoryQuietly(backupDirectory);
-      }
-    } catch (_) {
-      await _deleteDirectoryQuietly(stagingDirectory);
-      if (movedExistingDirectory &&
-          !await destinationDirectory.exists() &&
-          await backupDirectory.exists()) {
-        await backupDirectory.rename(destinationDirectory.path);
-      }
-      rethrow;
-    }
+        await _validateResourceDirectory(stagingDirectory.path, manifest);
+        await _writeInstalledMetadata(stagingDirectory.path, manifest);
+      },
+    );
   }
 
   Future<void> _cleanupDeprecatedGenericResources(
     OfflineResourceManifest manifest,
   ) async {
-    final root = await _genericResourceRootDirectory(manifest.kind);
+    final support = await _applicationSupportDirectoryProvider();
+    final root = _genericResourceRootDirectory(support, manifest.kind);
+    await ResourceDirectoryPublication.generic.recover(support);
     final deprecatedDirectoryNames = manifest.deprecatedDirectoryNames
         .where(_isSafeRelativePath)
         .toSet();
@@ -1428,9 +1515,7 @@ class ModelManager {
       ...deprecatedDirectoryNames,
       ...deprecatedResourceIds,
     };
-    final currentPath = p.normalize(
-      await resolveResourceDirectoryPath(manifest),
-    );
+    final currentPath = p.normalize(_genericResourceDirectory(support, manifest).path);
     final deletedPaths = <String>{};
 
     for (final directoryName in directCandidates) {
@@ -1455,7 +1540,7 @@ class ModelManager {
     }
 
     await for (final entity in root.list(followLinks: false)) {
-      if (entity is! Directory) {
+      if (entity is! Directory || isPublicationWorkDirectory(entity.path)) {
         continue;
       }
       final metadata = await _readInstalledMetadata(entity.path);
@@ -1485,6 +1570,7 @@ class ModelManager {
     if (directoryPath == currentPath ||
         directoryPath == rootPath ||
         !p.isWithin(rootPath, directoryPath) ||
+        p.split(p.relative(directoryPath, from: rootPath)).any(isPublicationWorkDirectory) ||
         !deletedPaths.add(directoryPath)) {
       return;
     }
@@ -1923,20 +2009,25 @@ class ModelManager {
         message.contains(_bundledCatalogAssetPath);
   }
 
-  Future<Directory> _genericResourceRootDirectory(
+  Directory _resourceDirectory(
+    Directory support,
+    OfflineResourceManifest manifest,
+  ) => _isSpeech(manifest.kind)
+      ? Directory(p.join(support.path, 'sherpa_onnx', manifest.directoryName))
+      : _genericResourceDirectory(support, manifest);
+
+  Directory _genericResourceDirectory(
+    Directory support,
+    OfflineResourceManifest manifest,
+  ) => Directory(p.join(
+    _genericResourceRootDirectory(support, manifest.kind).path,
+    manifest.directoryName,
+  ));
+
+  Directory _genericResourceRootDirectory(
+    Directory support,
     OfflineResourceKind kind,
-  ) async {
-    final supportDirectory = await _applicationSupportDirectoryProvider();
-    final root = Directory(
-      p.join(
-        supportDirectory.path,
-        _genericResourceRootDirectoryName,
-        kind.name,
-      ),
-    );
-    await root.create(recursive: true);
-    return root;
-  }
+  ) => Directory(p.join(support.path, _genericResourceRootDirectoryName, kind.name));
 
   Future<bool> _sha256Matches(File file, String expectedSha256) async {
     final digest = await sha256.bind(file.openRead()).first;
@@ -1951,19 +2042,16 @@ class ModelManager {
     }
   }
 
-  Future<void> _writeInstalledMetadata(
+  Future<Map<String, dynamic>> _writeInstalledMetadata(
     String directoryPath,
-    OfflineResourceManifest manifest,
-  ) async {
+    OfflineResourceManifest manifest, {
+    DateTime? verifiedAt,
+  }) async {
     final metadataFile = File(p.join(directoryPath, _metadataFileName));
-    await metadataFile.parent.create(recursive: true);
     final existing = await _readInstalledMetadata(directoryPath);
+    final timestamp = verifiedAt ?? _now();
     final installedAt =
-        _readMetadataDateTime(
-          existing,
-          'installedAt',
-        ) ??
-        _now();
+        _readMetadataDateTime(existing, 'installedAt') ?? timestamp;
 
     final fingerprints = <String, dynamic>{
       if (existing['fileFingerprints'] is Map)
@@ -1981,18 +2069,28 @@ class ModelManager {
       }
     }
 
-    await metadataFile.writeAsString(
-      jsonEncode({
-        ...existing,
-        'resourceId': manifest.resourceId,
-        'kind': manifest.kind.name,
-        'version': manifest.version,
-        'installedAt': installedAt.toIso8601String(),
-        'lastVerifiedAt': _now().toIso8601String(),
-        'manifest': manifest.toJson(),
-        'fileFingerprints': fingerprints,
-      }),
-    );
+    final updated = <String, dynamic>{
+      ...existing,
+      'resourceId': manifest.resourceId,
+      'kind': manifest.kind.name,
+      'version': manifest.version,
+      'installedAt': installedAt.toIso8601String(),
+      'lastVerifiedAt': timestamp.toIso8601String(),
+      'manifest': manifest.toJson(),
+      'fileFingerprints': fingerprints,
+    };
+    final temporary = await metadataFile.parent.createTemp('.metadata-');
+    try {
+      final stagedMetadata = File(p.join(temporary.path, _metadataFileName));
+      await stagedMetadata.writeAsString(
+        jsonEncode(updated),
+        flush: true,
+      );
+      await stagedMetadata.rename(metadataFile.path);
+    } finally {
+      await _deleteDirectoryQuietly(temporary);
+    }
+    return updated;
   }
 
   Future<Map<String, dynamic>> _readInstalledMetadata(
@@ -2012,43 +2110,6 @@ class ModelManager {
       return <String, dynamic>{};
     }
     return <String, dynamic>{};
-  }
-
-  Future<void> _recordLastVerifiedAt(
-    String directoryPath,
-    OfflineResourceManifest manifest,
-    DateTime verifiedAt,
-  ) async {
-    final metadata = Map<String, dynamic>.from(
-      await _readInstalledMetadata(directoryPath),
-    );
-    final metadataFile = File(p.join(directoryPath, _metadataFileName));
-    await metadataFile.parent.create(recursive: true);
-    metadata['resourceId'] = manifest.resourceId;
-    metadata['kind'] = manifest.kind.name;
-    metadata['version'] = manifest.version;
-    metadata['installedAt'] ??= verifiedAt.toIso8601String();
-    metadata['lastVerifiedAt'] = verifiedAt.toIso8601String();
-    metadata['manifest'] = manifest.toJson();
-
-    final fingerprints = <String, dynamic>{
-      if (metadata['fileFingerprints'] is Map)
-        ...Map<String, dynamic>.from(metadata['fileFingerprints'] as Map),
-    };
-    for (final file in manifest.files) {
-      final filePath = p.joinAll([directoryPath, ...file.path.split('/')]);
-      final stat = await _statOrNull(File(filePath));
-      if (stat != null && stat.size == file.sizeBytes) {
-        fingerprints[file.path] = {
-          'sizeBytes': stat.size,
-          'modifiedMs': stat.modified.millisecondsSinceEpoch,
-          'sha256': file.sha256,
-        };
-      }
-    }
-    metadata['fileFingerprints'] = fingerprints;
-
-    await metadataFile.writeAsString(jsonEncode(metadata));
   }
 
   DateTime? _readMetadataDateTime(
@@ -2126,128 +2187,99 @@ class ModelManager {
     }
   }
 
-  Future<void> _writePersistedInstallJobsNow(
+  List<OfflineResourceInstallJob> _retainInstallJobs(
     List<OfflineResourceInstallJob> jobs,
   ) {
-    final sortedJobs = [...jobs]
+    final ordered = [...jobs]
       ..sort((a, b) => b.startedAt.compareTo(a.startedAt));
-    final retainedJobs = sortedJobs.take(50).toList(growable: false);
-    return _storage.write(
-      installJobsStorageKey,
-      jsonEncode(
-        retainedJobs.map((job) => job.toJson()).toList(growable: false),
-      ),
+    var finishedHistory = 0;
+    return [
+      for (final job in ordered)
+        if (!job.isFinished || job.canResume || finishedHistory++ < 50) job,
+    ];
+  }
+
+  Future<void> _writeInstallJobState(List<OfflineResourceInstallJob> jobs) {
+    _installJobState = jobs;
+    final encoded = jsonEncode(jobs.map((job) => job.toJson()).toList());
+    final write = _installJobWriteChain.then(
+      (_) => _storage.write(installJobsStorageKey, encoded),
     );
+    _installJobWriteChain = write.catchError((Object _) {});
+    return write;
   }
 
   Future<void> _persistInstallJob(OfflineResourceInstallJob job) {
-    return _enqueueInstallJobStorageWrite(() async {
-      final jobsById = {
-        for (final persistedJob in _readPersistedInstallJobs())
-          persistedJob.jobId: persistedJob,
-      };
-      final previousJob = jobsById[job.jobId];
-      if (previousJob == null || _installJobIsAtLeastAsNew(job, previousJob)) {
-        jobsById[job.jobId] = job;
-      }
-      await _writePersistedInstallJobsNow(
-        jobsById.values.toList(growable: false),
-      );
-    });
-  }
-
-  Future<void> _enqueueInstallJobStorageWrite(
-    Future<void> Function() operation,
-  ) {
-    final nextWrite = _installJobWriteChain.then(
-      (_) => operation(),
-      onError: (_) => operation(),
+    _restoreInterruptedInstallJobs();
+    // A running remote operation can still report progress while it unwinds.
+    // Store the cancellation so a restart cannot resume that operation.
+    final control = _installQueue.controlFor(job.jobId);
+    final isCanceledDownload =
+        job.sourceType == OfflineResourceSourceType.remote &&
+        job.phase != OfflineResourceInstallPhase.completed &&
+        job.phase != OfflineResourceInstallPhase.canceled &&
+        (control?.isCanceled ?? false);
+    final state = isCanceledDownload
+        ? _canceledInstallJob(job, _installCanceledMessage)
+        : job;
+    return _writeInstallJobState(
+      _retainInstallJobs([
+        state,
+        for (final previous in _installJobState!)
+          if (previous.jobId != job.jobId) previous,
+      ]),
     );
-    _installJobWriteChain = nextWrite.catchError((_) {});
-    return nextWrite;
-  }
-
-  bool _installJobIsAtLeastAsNew(
-    OfflineResourceInstallJob nextJob,
-    OfflineResourceInstallJob previousJob,
-  ) {
-    final nextUpdatedAt =
-        nextJob.updatedAt ?? nextJob.completedAt ?? nextJob.startedAt;
-    final previousUpdatedAt =
-        previousJob.updatedAt ??
-        previousJob.completedAt ??
-        previousJob.startedAt;
-    if (nextUpdatedAt.isAfter(previousUpdatedAt)) {
-      return true;
-    }
-    if (nextUpdatedAt.isBefore(previousUpdatedAt)) {
-      return false;
-    }
-    return _installPhaseRank(nextJob.phase) >=
-        _installPhaseRank(previousJob.phase);
-  }
-
-  int _installPhaseRank(OfflineResourceInstallPhase phase) {
-    return switch (phase) {
-      OfflineResourceInstallPhase.queued => 0,
-      OfflineResourceInstallPhase.downloading => 1,
-      OfflineResourceInstallPhase.validating => 2,
-      OfflineResourceInstallPhase.installing => 3,
-      OfflineResourceInstallPhase.completed => 4,
-      OfflineResourceInstallPhase.failed => 4,
-      OfflineResourceInstallPhase.canceled => 4,
-    };
   }
 
   void _restoreInterruptedInstallJobs() {
-    if (_didRestoreInterruptedInstallJobs) {
-      return;
-    }
-    _didRestoreInterruptedInstallJobs = true;
-    final jobs = _readPersistedInstallJobs();
-    var changed = false;
-    final restoredJobs = <OfflineResourceInstallJob>[];
-    for (final job in jobs) {
+    if (_installJobState != null) return;
+    final interrupted = <OfflineResourceInstallJob>[];
+    final jobs = <OfflineResourceInstallJob>[];
+    for (final job in _readPersistedInstallJobs()) {
       if (job.isFinished) {
-        restoredJobs.add(job);
+        jobs.add(job);
         continue;
       }
-      changed = true;
-      final restoredJob = job.copyWith(
+      final restored = job.copyWith(
         phase: OfflineResourceInstallPhase.failed,
         message: 'Offline resource install was interrupted before completion.',
         completedAt: _now(),
         updatedAt: _now(),
-        canResume: true,
+        canResume: job.sourceType == OfflineResourceSourceType.remote,
       );
-      restoredJobs.add(restoredJob);
-      onJobChanged?.call(restoredJob);
+      interrupted.add(restored);
+      jobs.add(restored);
     }
-    if (changed) {
-      unawaited(_writePersistedInstallJobsNow(restoredJobs));
+
+    final restored = _retainInstallJobs(jobs);
+    _installJobState = restored;
+    for (final job in restored) {
+      _lastJobs.putIfAbsent(job.resourceId, () => job);
+    }
+    if (interrupted.isEmpty) return;
+
+    unawaited(_writeInstallJobState(restored));
+    for (final job in interrupted) {
+      onJobChanged?.call(job);
     }
   }
 
   OfflineResourceInstallJob? _findResumableInstallJob(
     OfflineResourceManifest manifest,
   ) {
-    final jobs =
-        _readPersistedInstallJobs()
-            .where(
-              (job) =>
-                  job.resourceId == manifest.resourceId &&
-                  job.resourceVersion == manifest.version &&
-                  job.canResume &&
-                  job.downloadDirectoryPath != null,
-            )
-            .toList(growable: false)
-          ..sort((a, b) => b.startedAt.compareTo(a.startedAt));
-    return jobs.isEmpty ? null : jobs.first;
+    for (final job in installJobs) {
+      if (job.sourceType == OfflineResourceSourceType.remote &&
+          job.resourceId == manifest.resourceId &&
+          job.resourceVersion == manifest.version) {
+        return job.canResume ? job : null;
+      }
+    }
+    return null;
   }
 
   Set<String> _protectedDownloadDirectoryPaths({DateTime? staleCutoff}) {
     final protected = <String>{};
-    for (final job in _readPersistedInstallJobs()) {
+    for (final job in installJobs) {
       final directoryPath = job.downloadDirectoryPath;
       final referenceTime = job.updatedAt ?? job.completedAt ?? job.startedAt;
       final isStillFresh =
@@ -2267,7 +2299,7 @@ class ModelManager {
 
   Map<String, DateTime> _downloadDirectoryReferenceTimes() {
     final references = <String, DateTime>{};
-    for (final job in _readPersistedInstallJobs()) {
+    for (final job in installJobs) {
       final directoryPath = job.downloadDirectoryPath;
       if (directoryPath == null || !job.canResume) {
         continue;
@@ -2314,7 +2346,14 @@ class ModelManager {
     return _installQueue.enqueue(
       job: job,
       onJobChanged: onJobChanged,
-      operation: operation,
+      operation: (control) async {
+        await _installJobWriteChain;
+        try {
+          return await operation(control);
+        } finally {
+          await _installJobWriteChain;
+        }
+      },
       duplicateFailure: _resourceFailure(
         kind: job.kind,
         message:
@@ -2330,6 +2369,20 @@ class ModelManager {
     OfflineResourceJobCallback? onJobChanged, {
     bool removeWhenFinished = false,
   }) {
+    unawaited(
+      _emitJobAndPersist(
+        job,
+        onJobChanged,
+        removeWhenFinished: removeWhenFinished,
+      ),
+    );
+  }
+
+  Future<void> _emitJobAndPersist(
+    OfflineResourceInstallJob job,
+    OfflineResourceJobCallback? onJobChanged, {
+    bool removeWhenFinished = false,
+  }) {
     final nextJob = job.copyWith(updatedAt: _now());
     _installQueue.updateLatestJob(nextJob);
     if (removeWhenFinished) {
@@ -2337,10 +2390,11 @@ class ModelManager {
     } else {
       _activeJobs[nextJob.resourceId] = nextJob;
     }
-    unawaited(_persistInstallJob(nextJob));
+    final persisted = _persistInstallJob(nextJob);
     this.onJobChanged?.call(nextJob);
     _notifyJobListeners(nextJob);
     onJobChanged?.call(nextJob);
+    return persisted;
   }
 
   void _emitFailedJob(
@@ -2363,16 +2417,24 @@ class ModelManager {
     String message,
     OfflineResourceJobCallback? onJobChanged,
   ) {
-    final canceledJob = job.copyWith(
-      phase: OfflineResourceInstallPhase.canceled,
-      message: message,
-      completedAt: _now(),
-      canResume:
-          job.sourceType == OfflineResourceSourceType.remote &&
-          job.downloadDirectoryPath != null,
+    _emitJob(
+      _canceledInstallJob(job, message),
+      onJobChanged,
+      removeWhenFinished: true,
     );
-    _emitJob(canceledJob, onJobChanged, removeWhenFinished: true);
   }
+
+  OfflineResourceInstallJob _canceledInstallJob(
+    OfflineResourceInstallJob job,
+    String message,
+  ) => job.copyWith(
+    phase: OfflineResourceInstallPhase.canceled,
+    message: message,
+    completedAt: _now(),
+    canResume:
+        job.sourceType == OfflineResourceSourceType.remote &&
+        job.downloadDirectoryPath != null,
+  );
 
   void _throwIfInstallCanceled(OfflineResourceJobControl control) {
     if (control.isCanceled ||
@@ -2567,8 +2629,10 @@ class ModelManager {
   DateTime? _snapshotAt;
   final Map<String, OfflineResourceInstallJob> _lastJobs = {};
 
-  OfflineResourceInstallJob? lastJobFor(String resourceId) =>
-      _lastJobs[resourceId];
+  OfflineResourceInstallJob? lastJobFor(String resourceId) {
+    _restoreInterruptedInstallJobs();
+    return _lastJobs[resourceId];
+  }
 
   OfflineResourceInstallJob? activeJobFor(String resourceId) {
     for (final job in activeJobs) {
@@ -2639,23 +2703,12 @@ class ModelManager {
 
   Future<void> resumeInterruptedInstalls() async {
     final snapshot = await loadSnapshot();
-    final manifests = {
-      for (final status in snapshot.statuses)
-        status.manifest.resourceId: status,
-    };
-    for (final job in installJobs) {
-      if (!job.canResume) {
-        continue;
+    for (final status in snapshot.statuses) {
+      if (status.isInstalled) continue;
+      final job = _findResumableInstallJob(status.manifest);
+      if (job?.phase == OfflineResourceInstallPhase.failed) {
+        queueInstall(status.manifest);
       }
-      final status = manifests[job.resourceId];
-      if (status == null || status.isInstalled) {
-        continue;
-      }
-      if (job.resourceVersion != null &&
-          job.resourceVersion != status.manifest.version) {
-        continue;
-      }
-      queueInstall(status.manifest);
     }
   }
 

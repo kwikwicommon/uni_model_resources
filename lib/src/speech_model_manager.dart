@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:uni_model_resources/src/resource_directory_publication.dart';
 import 'package:uni_model_resources/src/resource_failure.dart';
 import 'package:uni_model_resources/src/offline_resource_models.dart';
 import 'package:uni_model_resources/src/sherpa_model_registry.dart';
@@ -264,6 +265,13 @@ class SpeechModelManager {
   static Future<void> _fileSystemMutationTail = Future<void>.value();
   static const metadataFileName = '.transli_resource.json';
 
+  Future<void> recoverInterruptedPublications() {
+    return ResourceDirectoryPublication.speech.run(() async {
+      final support = await _getApplicationSupportDirectory();
+      await ResourceDirectoryPublication.speech.recover(support);
+    });
+  }
+
   Future<SpeechModelManifestDocument> parseManifestString(String source) async {
     final decoded = jsonDecode(source);
     if (decoded is! Map<String, dynamic>) {
@@ -341,29 +349,48 @@ class SpeechModelManager {
     return inspectModel(speechManifestFromOfflineResource(manifest));
   }
 
+  Future<T> inspectResourceManifestWith<T>(
+    OfflineResourceManifest manifest,
+    Future<T> Function(SpeechManagedModelStatus) operation,
+  ) {
+    return _inspectModelWith(speechManifestFromOfflineResource(manifest), operation);
+  }
+
   Future<SpeechModelImportResult> importResourceDirectory({
     required Directory sourceDirectory,
     required OfflineResourceManifest manifest,
     bool overwrite = true,
   }) {
-    return importModelDirectory(
-      sourceDirectory: sourceDirectory,
-      manifest: speechManifestFromOfflineResource(manifest),
-      overwrite: overwrite,
+    return _enqueueFileSystemMutation(
+      () => _importModelDirectoryUnlocked(
+        sourceDirectory: sourceDirectory,
+        manifest: speechManifestFromOfflineResource(manifest),
+        overwrite: overwrite,
+        resourceManifest: manifest,
+      ),
     );
   }
 
   Future<SpeechManagedModelStatus> inspectModel(
     SpeechModelManifest manifest,
-  ) async {
+  ) => _inspectModelWith(manifest, (status) async => status);
+
+  Future<T> _inspectModelWith<T>(
+    SpeechModelManifest manifest,
+    Future<T> Function(SpeechManagedModelStatus) operation,
+  ) {
     _validateManifestForFileSystemUse(manifest);
-    final root = await _getApplicationSupportDirectory();
-    final directoryPath = p.join(
-      root.path,
-      'sherpa_onnx',
-      manifest.directoryName,
-    );
-    return _inspectModelDirectory(directoryPath, manifest);
+    return ResourceDirectoryPublication.speech.run(() async {
+      final support = await _getApplicationSupportDirectory();
+      final directory = Directory(
+        p.join(support.path, 'sherpa_onnx', manifest.directoryName),
+      );
+      await ResourceDirectoryPublication.speech.recover(
+        support,
+        destination: directory,
+      );
+      return operation(await _inspectModelDirectory(directory.path, manifest));
+    });
   }
 
   Future<SpeechModelHandle> resolveModelHandle(
@@ -404,6 +431,7 @@ class SpeechModelManager {
     required Directory sourceDirectory,
     required SpeechModelManifest manifest,
     bool overwrite = true,
+    OfflineResourceManifest? resourceManifest,
   }) async {
     _validateManifestForFileSystemUse(manifest);
     if (!await sourceDirectory.exists()) {
@@ -443,14 +471,38 @@ class SpeechModelManager {
 
     if (overwrite) {
       await _runtimeResourceRegistry.releaseAll();
-      return _importModelDirectoryWithReplacement(
-        sourceDirectory: sourceDirectory,
-        destinationDirectory: destinationDirectory,
-        sherpaRoot: sherpaRoot,
-        manifest: manifest,
+      return ResourceDirectoryPublication.speech.run(
+        () => _importModelDirectoryWithReplacement(
+          sourceDirectory: sourceDirectory,
+          destinationDirectory: destinationDirectory,
+          support: root,
+          manifest: manifest,
+          resourceManifest: resourceManifest,
+        ),
       );
     }
 
+    return ResourceDirectoryPublication.speech.run(() async {
+      await ResourceDirectoryPublication.speech.recover(
+        root,
+        destination: destinationDirectory,
+        requireRecovery: true,
+      );
+      return _copyMissingModelFiles(
+        sourceDirectory,
+        destinationDirectory,
+        manifest,
+        resourceManifest,
+      );
+    });
+  }
+
+  Future<SpeechModelImportResult> _copyMissingModelFiles(
+    Directory sourceDirectory,
+    Directory destinationDirectory,
+    SpeechModelManifest manifest,
+    OfflineResourceManifest? resourceManifest,
+  ) async {
     await destinationDirectory.create(recursive: true);
 
     final copiedFiles = <String>[];
@@ -461,7 +513,7 @@ class SpeechModelManager {
         manifestFile,
       );
       final destinationFile = File(destinationPath);
-      if (!overwrite && await destinationFile.exists()) {
+      if (await destinationFile.exists()) {
         continue;
       }
       await destinationFile.parent.create(recursive: true);
@@ -469,7 +521,11 @@ class SpeechModelManager {
       copiedFiles.add(destinationPath);
     }
 
-    final status = await inspectModel(manifest);
+    final status = await _inspectModelDirectory(
+      destinationDirectory.path,
+      manifest,
+      resourceManifest: resourceManifest,
+    );
     if (status.handle == null) {
       throw SpeechModelResourceException(
         ResourceFailure(
@@ -488,65 +544,49 @@ class SpeechModelManager {
   Future<SpeechModelImportResult> _importModelDirectoryWithReplacement({
     required Directory sourceDirectory,
     required Directory destinationDirectory,
-    required Directory sherpaRoot,
+    required Directory support,
     required SpeechModelManifest manifest,
+    OfflineResourceManifest? resourceManifest,
   }) async {
-    await sherpaRoot.create(recursive: true);
-    final stagingDirectory = Directory(
-      p.join(
-        sherpaRoot.path,
-        '.${manifest.directoryName}.staging.${_now().microsecondsSinceEpoch}',
-      ),
-    );
     final copiedFiles = <String>[];
 
-    try {
-      await stagingDirectory.create(recursive: true);
-      for (final manifestFile in manifest.files) {
-        final sourcePath = _manifestFilePath(
-          sourceDirectory.path,
-          manifestFile,
-        );
-        final stagingPath = _manifestFilePath(
+    await ResourceDirectoryPublication.speech.replace(
+      support: support,
+      destination: destinationDirectory,
+      populate: (stagingDirectory) async {
+        for (final manifestFile in manifest.files) {
+          final sourcePath = _manifestFilePath(sourceDirectory.path, manifestFile);
+          final stagingPath = _manifestFilePath(stagingDirectory.path, manifestFile);
+          final destinationPath = _manifestFilePath(
+            destinationDirectory.path,
+            manifestFile,
+          );
+          final stagingFile = File(stagingPath);
+          await stagingFile.parent.create(recursive: true);
+          await File(sourcePath).copy(stagingPath);
+          copiedFiles.add(destinationPath);
+        }
+
+        final stagedStatus = await _inspectModelDirectory(
           stagingDirectory.path,
-          manifestFile,
+          manifest,
+          resourceManifest: resourceManifest,
         );
-        final destinationPath = _manifestFilePath(
-          destinationDirectory.path,
-          manifestFile,
-        );
-        final stagingFile = File(stagingPath);
-        await stagingFile.parent.create(recursive: true);
-        await File(sourcePath).copy(stagingPath);
-        copiedFiles.add(destinationPath);
-      }
+        if (stagedStatus.handle == null) {
+          throw SpeechModelResourceException(
+            ResourceFailure(
+              type: ResourceFailureType.resourceMissing,
+              module: ResourceFailureModule.offlineResource,
+              message: _modelUnavailableMessage(stagedStatus),
+              retryable: false,
+              action: ResourceFailureAction.installResource,
+            ),
+          );
+        }
+      },
+    );
 
-      final stagedStatus = await _inspectModelDirectory(
-        stagingDirectory.path,
-        manifest,
-      );
-      if (stagedStatus.handle == null) {
-        throw SpeechModelResourceException(
-          ResourceFailure(
-            type: ResourceFailureType.resourceMissing,
-            module: ResourceFailureModule.offlineResource,
-            message: _modelUnavailableMessage(stagedStatus),
-            retryable: false,
-            action: ResourceFailureAction.installResource,
-          ),
-        );
-      }
-
-      await _replaceDirectory(
-        destinationDirectory: destinationDirectory,
-        replacementDirectory: stagingDirectory,
-      );
-    } catch (_) {
-      await _deleteDirectoryIfExists(stagingDirectory);
-      rethrow;
-    }
-
-    final status = await inspectModel(manifest);
+    final status = await _inspectModelDirectory(destinationDirectory.path, manifest);
     if (status.handle == null) {
       throw SpeechModelResourceException(
         ResourceFailure(
@@ -560,35 +600,6 @@ class SpeechModelManager {
     }
 
     return SpeechModelImportResult(status: status, copiedFiles: copiedFiles);
-  }
-
-  Future<void> _replaceDirectory({
-    required Directory destinationDirectory,
-    required Directory replacementDirectory,
-  }) async {
-    Directory? backupDirectory;
-    if (await _isRealDirectory(destinationDirectory)) {
-      backupDirectory = Directory(
-        '${destinationDirectory.path}.backup.${_now().microsecondsSinceEpoch}',
-      );
-      await destinationDirectory.rename(backupDirectory.path);
-    }
-
-    try {
-      await replacementDirectory.rename(destinationDirectory.path);
-    } catch (_) {
-      if (backupDirectory != null &&
-          !await destinationDirectory.exists() &&
-          await backupDirectory.exists()) {
-        await backupDirectory.rename(destinationDirectory.path);
-      }
-      rethrow;
-    }
-    if (backupDirectory != null) {
-      try {
-        await _deleteDirectoryIfExists(backupDirectory);
-      } catch (_) {}
-    }
   }
 
   Future<void> _deleteDirectoryIfExists(Directory directory) async {
@@ -635,16 +646,20 @@ class SpeechModelManager {
     }
 
     await _runtimeResourceRegistry.releaseAll();
-    await for (final entity in sherpaRoot.list(followLinks: false)) {
-      if (entity is! Directory) {
-        continue;
+    await ResourceDirectoryPublication.speech.run(() async {
+      await ResourceDirectoryPublication.speech.recover(root);
+      await for (final entity in sherpaRoot.list(followLinks: false)) {
+        if (entity is! Directory ||
+            ResourceDirectoryPublication.isWorkDirectory(entity.path)) {
+          continue;
+        }
+        final directoryName = p.basename(entity.path);
+        if (directoryName != manifest.directoryName &&
+            manifest.deprecatedModelIds.contains(directoryName)) {
+          await _deleteDirectoryIfExists(entity);
+        }
       }
-      final directoryName = p.basename(entity.path);
-      if (directoryName != manifest.directoryName &&
-          manifest.deprecatedModelIds.contains(directoryName)) {
-        await _deleteDirectoryIfExists(entity);
-      }
-    }
+    });
   }
 
   Future<FileStat?> _statOrNull(FileSystemEntity entity) async {
@@ -678,6 +693,7 @@ class SpeechModelManager {
     required SpeechModelManifest manifest,
     Map<String, dynamic>? existingMetadata,
     Map<String, dynamic>? fingerprints,
+    OfflineResourceManifest? resourceManifest,
   }) async {
     final metadataFile = File(p.join(directoryPath, metadataFileName));
     await metadataFile.parent.create(recursive: true);
@@ -690,14 +706,19 @@ class SpeechModelManager {
     final updated = <String, dynamic>{
       ...existing,
       'modelId': manifest.id,
-      'kind': manifest.kind.name,
+      'kind':
+          resourceManifest?.kind.name ?? existing['kind'] ?? manifest.kind.name,
       'version': manifest.version,
       'directoryName': manifest.directoryName,
       'installedAt': installedAt,
       'lastVerifiedAt': nowIso,
       'fileFingerprints': fingerprints ?? existing['fileFingerprints'] ?? <String, dynamic>{},
+      if (resourceManifest != null) ...{
+        'resourceId': resourceManifest.resourceId,
+        'manifest': resourceManifest.toJson(),
+      },
     };
-    await metadataFile.writeAsString(jsonEncode(updated));
+    await metadataFile.writeAsString(jsonEncode(updated), flush: true);
   }
 
   Future<(SpeechModelFileStatus, Map<String, dynamic>?)> _inspectFile(
@@ -790,8 +811,9 @@ class SpeechModelManager {
 
   Future<SpeechManagedModelStatus> _inspectModelDirectory(
     String directoryPath,
-    SpeechModelManifest manifest,
-  ) async {
+    SpeechModelManifest manifest, {
+    OfflineResourceManifest? resourceManifest,
+  }) async {
     final metadata = await _readInstalledMetadata(directoryPath);
     final savedFingerprints = (metadata['fileFingerprints'] is Map)
         ? Map<String, dynamic>.from(metadata['fileFingerprints'] as Map)
@@ -824,12 +846,14 @@ class SpeechModelManager {
     final isInstalled = fileStatuses.every((status) => status.isValid);
     if (isInstalled &&
         (fingerprintsChanged ||
-            savedFingerprints.length != manifest.files.length)) {
+            savedFingerprints.length != manifest.files.length ||
+            resourceManifest != null)) {
       await _writeInstalledMetadata(
         directoryPath: directoryPath,
         manifest: manifest,
         existingMetadata: metadata,
         fingerprints: updatedFingerprints,
+        resourceManifest: resourceManifest,
       );
     }
 

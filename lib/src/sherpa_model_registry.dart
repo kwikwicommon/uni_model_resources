@@ -5,6 +5,7 @@ import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:uni_model_resources/src/offline_resource_models.dart';
+import 'package:uni_model_resources/src/resource_directory_publication.dart';
 
 class SherpaWhisperModelConfig {
   const SherpaWhisperModelConfig({
@@ -304,8 +305,7 @@ class SherpaModelRegistry {
 
   Future<SherpaWhisperModelStatus> resolveWhisperModel({
     String modelId = 'whisper_tiny',
-  }) async {
-    final root = await _getApplicationSupportDirectory();
+  }) => _withInstalledDirectories((root) async {
     final manifestDefinition = await _resolveWhisperDefinitionFromManifests(
       root,
       modelId,
@@ -324,28 +324,26 @@ class SherpaModelRegistry {
       );
     }
     return _whisperDefinition.resolve(root);
-  }
+  });
 
-  Future<List<SherpaTtsModelStatus>> listTtsModels() async {
-    final root = await _getApplicationSupportDirectory();
+  Future<List<SherpaTtsModelStatus>> listTtsModels() =>
+      _withInstalledDirectories((root) async {
     final statuses = <SherpaTtsModelStatus>[];
     for (final definition in await _resolveTtsDefinitions(root)) {
       statuses.add(await definition.resolve(root));
     }
     return statuses;
-  }
+  });
 
   Future<SherpaTtsModelStatus?> resolveTtsModelForLanguage(
     String languageCode,
-  ) async {
+  ) => _withInstalledDirectories((root) async {
     final normalizedLanguageCode = languageCode
         .trim()
         .replaceAll('_', '-')
         .toLowerCase()
         .split('-')
         .first;
-    final root = await _getApplicationSupportDirectory();
-
     SherpaTtsModelStatus? firstMissingMatch;
     for (final definition in await _resolveTtsDefinitions(root)) {
       if (!definition.languageCodes.contains(normalizedLanguageCode)) {
@@ -360,12 +358,11 @@ class SherpaModelRegistry {
     }
 
     return firstMissingMatch;
-  }
+  });
 
   Future<SherpaSpeakerEmbeddingModelStatus> resolveSpeakerEmbeddingModel({
     String modelId = 'speaker_embedding_default',
-  }) async {
-    final root = await _getApplicationSupportDirectory();
+  }) => _withInstalledDirectories((root) async {
     final definition = await _resolveSpeakerEmbeddingDefinitionFromManifests(
       root,
       modelId,
@@ -384,13 +381,11 @@ class SherpaModelRegistry {
       );
     }
     return _speakerEmbeddingDefinition.resolve(root);
-  }
+  });
 
   Future<List<OfflineResourceManifest>>
-  listInstalledSpeechResourceManifests() async {
-    final root = await _getApplicationSupportDirectory();
-    return _loadInstalledSpeechResourceManifests(root);
-  }
+  listInstalledSpeechResourceManifests() =>
+      _withInstalledDirectories(_loadInstalledSpeechResourceManifests);
 
   Future<OfflineResourceManifest?> findInstalledSpeechResourceManifest(
     String resourceId,
@@ -423,6 +418,16 @@ class SherpaModelRegistry {
       return _whisperDefinitionFromManifest(manifest);
     }
     return null;
+  }
+
+  Future<T> _withInstalledDirectories<T>(
+    Future<T> Function(Directory) operation,
+  ) {
+    return ResourceDirectoryPublication.speech.run(() async {
+      final support = await _getApplicationSupportDirectory();
+      await ResourceDirectoryPublication.speech.recover(support);
+      return operation(support);
+    });
   }
 
   Future<_SherpaSpeakerEmbeddingDefinition?>
@@ -475,13 +480,15 @@ class SherpaModelRegistry {
     final sherpaRoot = Directory(
       p.join(applicationSupportDirectory.path, 'sherpa_onnx'),
     );
-    if (!await sherpaRoot.exists()) {
+    if (await _entityTypeOrNotFound(sherpaRoot.path) !=
+        FileSystemEntityType.directory) {
       return const [];
     }
 
     final manifests = <OfflineResourceManifest>[];
     await for (final entity in sherpaRoot.list(followLinks: false)) {
-      if (entity is! Directory) {
+      if (entity is! Directory ||
+          ResourceDirectoryPublication.isWorkDirectory(entity.path)) {
         continue;
       }
       final metadataFile = File(p.join(entity.path, _metadataFileName));

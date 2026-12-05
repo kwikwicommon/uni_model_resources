@@ -1,3 +1,4 @@
+import 'dart:developer' as developer;
 import 'dart:io';
 
 import 'package:uni_model_resources/src/offline_resource_models.dart';
@@ -9,12 +10,27 @@ class SpeechResourceAdapter {
 
   final SpeechModelManager _speechModelManager;
 
+  Future<void> recoverInterruptedPublications() =>
+      _speechModelManager.recoverInterruptedPublications();
+
   Future<OfflineResourceStatus> inspectResource(
     OfflineResourceManifest manifest,
-  ) async {
-    final speechStatus = await _speechModelManager.inspectResourceManifest(
+  ) => inspectResourceWith(manifest, (status) async => status);
+
+  Future<T> inspectResourceWith<T>(
+    OfflineResourceManifest manifest,
+    Future<T> Function(OfflineResourceStatus) operation,
+  ) {
+    return _speechModelManager.inspectResourceManifestWith(
       manifest,
+      (status) => operation(_resourceStatus(manifest, status)),
     );
+  }
+
+  OfflineResourceStatus _resourceStatus(
+    OfflineResourceManifest manifest,
+    SpeechManagedModelStatus speechStatus,
+  ) {
     final files = speechStatus.files
         .map(
           (fileStatus) => OfflineResourceFileStatus(
@@ -34,6 +50,7 @@ class SpeechResourceAdapter {
     );
   }
 
+  /// Publishes the verified resource files and their full installed manifest.
   Future<void> installFromDirectory({
     required Directory sourceDirectory,
     required OfflineResourceManifest manifest,
@@ -45,7 +62,17 @@ class SpeechResourceAdapter {
     );
     final speechManifest = _speechModelManager
         .speechManifestFromOfflineResource(manifest);
-    await _speechModelManager.cleanupDeprecatedModels(speechManifest);
+    try {
+      await _speechModelManager.cleanupDeprecatedModels(speechManifest);
+    } catch (error, stackTrace) {
+      developer.log(
+        'Could not clean up deprecated speech models for "${manifest.resourceId}".',
+        name: 'uni_model_resources',
+        level: 900,
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
   }
 
   OfflineResourceFileManifest _findFileManifest(
