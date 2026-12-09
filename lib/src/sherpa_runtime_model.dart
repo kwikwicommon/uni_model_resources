@@ -3,6 +3,22 @@ import 'package:path/path.dart' as p;
 import 'offline_resource_models.dart';
 import 'speech_model_manager.dart';
 
+/// Runtime binding keys of a Supertonic model, named as in
+/// `OfflineTtsSupertonicModelConfig`.
+const kSherpaSupertonicFileKeys = <String>[
+  'durationPredictor',
+  'textEncoder',
+  'vectorEstimator',
+  'vocoder',
+  'ttsJson',
+  'unicodeIndexer',
+  'voiceStyle',
+];
+
+/// The ISO 639-1 code of [locale], e.g. `zh` for `zh_CN`.
+String sherpaBaseLanguage(String locale) =>
+    locale.trim().replaceAll('_', '-').toLowerCase().split('-').first;
+
 /// Validated, explicitly bound Sherpa runtime files.
 class SherpaRuntimeModel {
   SherpaRuntimeModel({required this.manifest, required this.handle}) {
@@ -22,6 +38,7 @@ class SherpaRuntimeModel {
       'vits',
       'kokoro',
       'kitten',
+      'supertonic',
     }.contains(modelType)) {
       throw FormatException('Unsupported Sherpa model type: $modelType');
     }
@@ -40,6 +57,7 @@ class SherpaRuntimeModel {
       'whisper' => ['encoder', 'decoder', 'tokens'],
       'zipformer' => ['encoder', 'decoder', 'joiner', 'tokens'],
       'kokoro' || 'kitten' => ['model', 'tokens', 'voices'],
+      'supertonic' => kSherpaSupertonicFileKeys,
       _ => ['model', 'tokens'],
     }) {
       file(key);
@@ -100,19 +118,23 @@ class SherpaRuntimeModel {
     return values.map((value) => handle.files[value]!).join(',');
   }
 
-  void requireLanguage(String locale) {
-    final language = locale
-        .trim()
-        .replaceAll('_', '-')
-        .toLowerCase()
-        .split('-')
-        .first;
-    if (language == 'auto' ||
+  /// Absolute paths of the Supertonic files, keyed as in
+  /// [kSherpaSupertonicFileKeys]; empty for other model types.
+  Map<String, String> get supertonicFiles => modelType == 'supertonic'
+      ? {for (final key in kSherpaSupertonicFileKeys) key: file(key)}
+      : const {};
+
+  /// Whether the model handles [locale]; `auto` and empty count as handled.
+  bool supportsLanguage(String locale) {
+    final language = sherpaBaseLanguage(locale);
+    return language == 'auto' ||
         language.isEmpty ||
-        manifest.languageCodes.contains('multi')) {
-      return;
-    }
-    if (!manifest.languageCodes.contains(language)) {
+        manifest.languageCodes.contains('multi') ||
+        manifest.languageCodes.contains(language);
+  }
+
+  void requireLanguage(String locale) {
+    if (!supportsLanguage(locale)) {
       throw UnsupportedError('${manifest.title} does not support $locale.');
     }
   }
@@ -120,12 +142,7 @@ class SherpaRuntimeModel {
   int speakerId(String locale, String? voiceId) {
     requireLanguage(locale);
     final defaults = options['defaultSpeakers'];
-    final language = locale
-        .trim()
-        .replaceAll('_', '-')
-        .toLowerCase()
-        .split('-')
-        .first;
+    final language = sherpaBaseLanguage(locale);
     final count = options['speakerCount'];
     final supplied = voiceId?.trim();
     final int? id;

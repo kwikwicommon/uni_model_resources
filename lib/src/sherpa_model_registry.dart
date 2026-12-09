@@ -6,6 +6,8 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:uni_model_resources/src/offline_resource_models.dart';
 import 'package:uni_model_resources/src/resource_directory_publication.dart';
+import 'package:uni_model_resources/src/sherpa_runtime_model.dart'
+    show kSherpaSupertonicFileKeys;
 
 class SherpaWhisperModelConfig {
   const SherpaWhisperModelConfig({
@@ -28,6 +30,7 @@ class SherpaTtsModelConfig {
     required this.modelId,
     this.modelType = 'vits',
     this.voicesPath = '',
+    this.supertonicFiles = const {},
     this.defaultSpeakers = const {},
     this.speakerCount,
     required this.languageCodes,
@@ -43,6 +46,10 @@ class SherpaTtsModelConfig {
 
   final String modelType;
   final String voicesPath;
+
+  /// Absolute Supertonic file paths keyed as in [kSherpaSupertonicFileKeys];
+  /// empty for other model types, whose [modelPath] and [tokensPath] apply.
+  final Map<String, String> supertonicFiles;
   final Map<String, int> defaultSpeakers;
   final int? speakerCount;
   final String modelId;
@@ -552,6 +559,16 @@ class SherpaModelRegistry {
   _SherpaTtsDefinition? _ttsDefinitionFromManifest(
     OfflineResourceManifest manifest,
   ) {
+    final bindings = manifest.runtimeBindings.where(
+      (binding) => binding.kind == OfflineResourceRuntimeBindingKind.speechTts,
+    );
+    final options = bindings.isEmpty
+        ? const <String, Object?>{}
+        : bindings.first.options;
+    final modelType = options['modelType']?.toString() ?? 'vits';
+    if (modelType == 'supertonic') {
+      return _supertonicDefinitionFromManifest(manifest, options);
+    }
     final modelPath =
         _safeManifestEntryFile(manifest) ??
         _findManifestFilePath(
@@ -566,13 +583,6 @@ class SherpaModelRegistry {
     if (modelPath == null || tokensPath == null) {
       return null;
     }
-    final bindings = manifest.runtimeBindings.where(
-      (binding) => binding.kind == OfflineResourceRuntimeBindingKind.speechTts,
-    );
-    final options = bindings.isEmpty
-        ? const <String, Object?>{}
-        : bindings.first.options;
-    final modelType = options['modelType']?.toString() ?? 'vits';
     if (!const {'vits', 'kokoro', 'kitten'}.contains(modelType)) return null;
     final voices = _findManifestFilePath(
       manifest,
@@ -586,18 +596,11 @@ class SherpaModelRegistry {
               .where((path) => manifest.files.any((file) => file.path == path))
               .toList()
         : <String>[];
-    final speakers = options['defaultSpeakers'];
     return _SherpaTtsDefinition(
       modelType: modelType,
       voicesFileName: voices,
       lexiconFileNames: lexiconNames,
-      defaultSpeakers: speakers is Map
-          ? {
-              for (final entry in speakers.entries)
-                if (entry.value is int)
-                  entry.key.toString(): entry.value as int,
-            }
-          : const {},
+      defaultSpeakers: _defaultSpeakers(options),
       speakerCount: options['speakerCount'] is int
           ? options['speakerCount'] as int
           : null,
@@ -622,6 +625,47 @@ class SherpaModelRegistry {
       ),
       resourceManifest: manifest,
     );
+  }
+
+  /// A Supertonic model binds its seven files by name; it has no single
+  /// model file or token table.
+  _SherpaTtsDefinition? _supertonicDefinitionFromManifest(
+    OfflineResourceManifest manifest,
+    Map<String, Object?> options,
+  ) {
+    final files = <String, String>{};
+    for (final key in kSherpaSupertonicFileKeys) {
+      final path = options[key];
+      if (path is! String ||
+          !manifest.files.any((file) => file.path == path)) {
+        return null;
+      }
+      files[key] = path;
+    }
+    return _SherpaTtsDefinition(
+      modelType: 'supertonic',
+      supertonicFileNames: files,
+      defaultSpeakers: _defaultSpeakers(options),
+      speakerCount: options['speakerCount'] is int
+          ? options['speakerCount'] as int
+          : null,
+      modelId: manifest.resourceId,
+      languageCodes: manifest.languageCodes,
+      directoryName: manifest.directoryName,
+      modelFileName: '',
+      tokensFileName: '',
+      resourceManifest: manifest,
+    );
+  }
+
+  static Map<String, int> _defaultSpeakers(Map<String, Object?> options) {
+    final speakers = options['defaultSpeakers'];
+    return speakers is Map
+        ? {
+            for (final entry in speakers.entries)
+              if (entry.value is int) entry.key.toString(): entry.value as int,
+          }
+        : const {};
   }
 
   _SherpaSpeakerEmbeddingDefinition? _speakerEmbeddingDefinitionFromManifest(
@@ -825,6 +869,7 @@ class _SherpaTtsDefinition {
     required this.modelId,
     this.modelType = 'vits',
     this.voicesFileName,
+    this.supertonicFileNames = const {},
     this.lexiconFileNames = const [],
     this.defaultSpeakers = const {},
     this.speakerCount,
@@ -842,6 +887,7 @@ class _SherpaTtsDefinition {
 
   final String modelType;
   final String? voicesFileName;
+  final Map<String, String> supertonicFileNames;
   final List<String> lexiconFileNames;
   final Map<String, int> defaultSpeakers;
   final int? speakerCount;
@@ -866,8 +912,12 @@ class _SherpaTtsDefinition {
       directoryName,
     );
     final requiredFilePaths = <String>[
-      p.join(directoryPath, modelFileName),
-      p.join(directoryPath, tokensFileName),
+      if (supertonicFileNames.isEmpty) ...[
+        p.join(directoryPath, modelFileName),
+        p.join(directoryPath, tokensFileName),
+      ],
+      for (final name in supertonicFileNames.values)
+        p.join(directoryPath, name),
     ];
     if (voicesFileName != null) {
       requiredFilePaths.add(p.join(directoryPath, voicesFileName!));
@@ -919,12 +969,20 @@ class _SherpaTtsDefinition {
               voicesPath: voicesFileName == null
                   ? ''
                   : p.join(directoryPath, voicesFileName!),
+              supertonicFiles: {
+                for (final entry in supertonicFileNames.entries)
+                  entry.key: p.join(directoryPath, entry.value),
+              },
               defaultSpeakers: defaultSpeakers,
               speakerCount: speakerCount,
               modelId: modelId,
               languageCodes: languageCodes,
-              modelPath: p.join(directoryPath, modelFileName),
-              tokensPath: p.join(directoryPath, tokensFileName),
+              modelPath: modelFileName.isEmpty
+                  ? ''
+                  : p.join(directoryPath, modelFileName),
+              tokensPath: tokensFileName.isEmpty
+                  ? ''
+                  : p.join(directoryPath, tokensFileName),
               outputDirPath: outputDirPath,
               dataDirPath: dataDirectoryName == null
                   ? ''
